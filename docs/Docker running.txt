@@ -1,2 +1,3 @@
-docker build -t portfolio-app
-docker run -p 8501:8501 portfolio-app
+docker build -t portfolio-app . - сборка
+docker run -p 8501:8501 portfolio-app - запуск приложения
+docker stop 3eadedce4329 - остановка, имя = в Docker
