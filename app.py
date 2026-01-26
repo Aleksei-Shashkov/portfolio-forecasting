@@ -1,293 +1,218 @@
 import streamlit as st
-import yfinance as yf
-import pandas as pd
 import numpy as np
-from prophet import Prophet
-import riskfolio as rp
-import plotly.express as px
+import pandas as pd
+import yfinance as yf
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import seaborn as sns
+import cvxpy as cp
+from statsmodels.tsa.arima.model import ARIMA
+from xgboost import XGBRegressor
+from datetime import datetime, timedelta
 
+# Style Settings
+sns.set_style("whitegrid")
+st.set_page_config(page_title="Portfolio Optimizer", layout="wide")
 
-# -----------------------------
-# Data loading
-# -----------------------------
-def load_prices(tickers, start, end, freq):
-    raw = yf.download(tickers, start=start, end=end, auto_adjust=True)
-    prices = raw["Close"].ffill()
+# --- FUNCTIONS ---
 
-    if freq == "Monthly":
-        prices = prices.resample("M").last()
-    elif freq == "Yearly":
-        prices = prices.resample("Y").last()
-
-    returns = prices.pct_change().dropna()
+@st.cache_data
+def load_data(tickers, start, end):
+    prices = yf.download(tickers, start=start, end=end, auto_adjust=True)["Close"]
+    if isinstance(prices, pd.Series):
+        prices = prices.to_frame()
+    prices = prices.dropna()
+    returns = np.log(prices / prices.shift(1)).dropna()
     return prices, returns
 
+def calculate_sortino(returns, target_return=0):
+    downside_returns = returns[returns < target_return]
+    if len(downside_returns) < 2:
+        return 0
+    downside_deviation = np.sqrt(np.mean(downside_returns**2))
+    expected_return = returns.mean()
+    return expected_return / downside_deviation if downside_deviation != 0 else 0
 
-# -----------------------------
-# Prophet forecasting
-# -----------------------------
-def forecast_prices_prophet(prices, horizon):
-    forecasts = {}
+def estimate_risk_return(returns, horizon_days):
+    mu_d = returns.mean()
+    cov_d = returns.cov()
+    return mu_d * horizon_days, cov_d * horizon_days
 
-    freq = pd.infer_freq(prices.index)
-    if freq is None:
-        freq = "D"
-
-    for col in prices.columns:
-        df = prices[[col]].reset_index()
-        df.columns = ["ds", "y"]
-
-        model = Prophet(daily_seasonality=True)
-        model.fit(df)
-
-        future = model.make_future_dataframe(periods=horizon, freq=freq)
-        fcst = model.predict(future)
-
-        f = fcst.set_index("ds")["yhat"].iloc[-horizon:]
-        f.index = f.index.normalize()
-
-        forecasts[col] = f
-
-    return pd.DataFrame(forecasts)
-
-
-# -----------------------------
-# Data diagnostics
-# -----------------------------
-def diagnose_returns(returns, label=""):
-    st.subheader(f"{label}")
-
-    if returns is None or returns.empty:
-        st.error("❌ Data is empty — optimization is not possible.")
-        return
-
-    nan_count = returns.isna().sum().sum()
-    if nan_count > 0:
-        st.warning(f"⚠️ Found {nan_count} NaN values. They will be removed.")
+def mean_variance_optimization(mu, Sigma, obj_type="max_sharpe"):
+    n = len(mu)
+    w = cp.Variable(n)
+    risk = cp.quad_form(w, Sigma.values)
+    
+    if obj_type == "min_variance":
+        # Pure risk minimization (ignores expected returns)
+        objective = cp.Minimize(risk)
+        constraints = [cp.sum(w) == 1, w >= 0]
     else:
-        st.success("✔ No missing values.")
+        # Standard MVO: minimize risk with return constraint
+        objective = cp.Minimize(risk)
+        constraints = [cp.sum(w) == 1, w @ mu.values >= mu.mean(), w >= 0]
+    
+    prob = cp.Problem(objective, constraints)
+    prob.solve()
+    
+    if w.value is None:
+        return pd.Series(1/n, index=mu.index)
+    return pd.Series(w.value, index=mu.index)
 
-    if len(returns) < 30:
-        st.warning(
-            f"⚠️ Very few data points ({len(returns)} rows). "
-            "The covariance matrix may be degenerate."
-        )
-
-    corr = returns.corr()
-    if (corr.abs() > 0.95).sum().sum() > len(returns.columns):
-        st.warning("⚠️ Assets are highly correlated. Optimization may be unstable.")
-
-    cov = returns.cov()
-    eigvals = np.linalg.eigvals(cov)
-
-    if np.any(eigvals <= 0):
-        st.error("❌ Covariance matrix is not positive definite.")
-    else:
-        st.success("✔ Covariance matrix is positive definite.")
-
-
-# -----------------------------
-# Robust Riskfolio optimization
-# -----------------------------
-def optimize_portfolio(returns, rf=0.0):
-    if returns is None or returns.empty:
-        return None
-
-    returns = returns.loc[:, returns.std() > 0]
-    returns = returns.loc[:, (returns != returns.iloc[0]).any()]
-
-    if returns.shape[1] < 2:
-        st.warning("⚠ Less than two assets remain after cleaning — optimization is not possible.")
-        return None
-
-    port = rp.Portfolio(returns=returns)
-
+def get_arima_forecast_series(series, horizon):
     try:
-        port.assets_stats(method_mu="hist", method_cov="ledoit")
-        port.cov = rp.cov_fix(port.cov)
+        model = ARIMA(series, order=(1,0,1))
+        fit = model.fit()
+        return fit.forecast(steps=horizon)
+    except:
+        return pd.Series(series.mean(), index=range(horizon))
 
-        weights = port.optimization(
-            model="Classic",
-            rm="MV",
-            obj="Sharpe",
-            rf=rf,
-            l=0.05
-        )
+def get_xgb_forecast_series(series, horizon):
+    df = pd.DataFrame({"y": series})
+    for l in range(1, 6):
+        df[f"lag_{l}"] = df["y"].shift(l)
+    df = df.dropna()
+    X, y = df.drop("y", axis=1), df["y"]
+    model = XGBRegressor(n_estimators=100, max_depth=3)
+    model.fit(X, y)
+    last = X.iloc[-1].values.reshape(1, -1)
+    preds = []
+    for _ in range(horizon):
+        p = model.predict(last)[0]
+        preds.append(p)
+        last = np.roll(last, -1)
+        last[0, -1] = p
+    return pd.Series(preds)
 
-        return weights
+# --- STREAMLIT INTERFACE ---
 
-    except Exception as e:
-        st.error(f"❌ Optimization failed: {e}")
-        return None
+st.title("📈 Portfolio Forecasting & Optimization")
 
-
-# -----------------------------
-# Portfolio metrics
-# -----------------------------
-def portfolio_metrics(weights, returns, rf=0.0):
-    if weights is None or returns is None or returns.empty:
-        return np.nan, np.nan, np.nan, np.nan
-
-    if hasattr(weights, "values"):
-        w = weights.values.flatten()
-        cols = list(weights.index)
-    else:
-        w = np.asarray(weights).flatten()
-        cols = list(returns.columns[:len(w)])
-
-    try:
-        returns = returns[cols]
-    except Exception:
-        return np.nan, np.nan, np.nan, np.nan
-
-    port_ret = returns @ w
-
-    if port_ret.empty:
-        return np.nan, np.nan, np.nan, np.nan
-
-    mean_ret = port_ret.mean()
-    vol = port_ret.std()
-    sharpe = (mean_ret - rf) / vol if vol > 0 else np.nan
-
-    downside = port_ret[port_ret < rf] - rf
-    sortino_denom = np.sqrt((downside**2).mean()) if len(downside) > 0 else np.nan
-    sortino = (mean_ret - rf) / sortino_denom if sortino_denom > 0 else np.nan
-
-    return mean_ret, vol, sharpe, sortino
-
-
-# -----------------------------
-# Visualization: cumulative returns
-# -----------------------------
-def plot_cumulative_returns(future_returns, w_hist, w_fore, w_real, rf):
-    st.subheader("Cumulative portfolio returns")
-
-    curves = {}
-
-    for name, w in [
-        ("Historical", w_hist),
-        ("Forecast-based", w_fore),
-        ("Realized optimal", w_real)
-    ]:
-        if w is not None:
-            wv = w.values.flatten()
-            port_ret = future_returns @ wv
-            curves[name] = (1 + port_ret).cumprod()
-
-    if not curves:
-        st.write("No portfolios available for return curve plotting.")
-        return
-
-    df_curves = pd.DataFrame(curves)
-
-    fig = px.line(df_curves, title="Cumulative portfolio returns")
-    fig.update_layout(xaxis_tickformat="%b-%y")
-
-    st.plotly_chart(fig, use_container_width=True)
-
-
-# -----------------------------
-# Streamlit UI
-# -----------------------------
-st.set_page_config(page_title="Portfolio Forecasting & Optimization", layout="wide")
-
-st.title("📈 Portfolio Forecasting & Optimization (Prophet + Riskfolio)")
-
-st.sidebar.header("Settings")
-
-tickers = st.sidebar.multiselect(
-    "Select stocks",
-    ["AAPL", "MSFT", "TSLA", "AMZN", "GOOG"],
-    default=["AAPL", "MSFT", "TSLA", "AMZN", "GOOG"]
-)
-
-start = st.sidebar.date_input("Start date", value=pd.to_datetime("2005-01-01"))
-end = st.sidebar.date_input("End date", value=pd.to_datetime("2025-12-31"))
-
+# SIDEBAR
+st.sidebar.header("Parameters")
+tickers = st.sidebar.multiselect("Select stocks", ["AAPL", "MSFT", "TSLA", "AMZN", "GOOG", "NVDA", "META"], default=["AAPL", "MSFT", "TSLA", "AMZN", "GOOG"])
+start_dt = st.sidebar.date_input("Start date", value=pd.to_datetime("2015-01-01"))
+end_dt = st.sidebar.date_input("End date", value=pd.to_datetime(datetime.now()))
 freq = st.sidebar.selectbox("Frequency", ["Daily", "Monthly", "Yearly"])
-horizon = st.sidebar.number_input("Forecast horizon (periods)", min_value=1, max_value=365, value=60)
-rf = st.sidebar.number_input("Risk-free rate", min_value=0.0, max_value=0.1, value=0.02)
+horizon_input = st.sidebar.number_input("Forecast horizon (periods)", min_value=1, max_value=365, value=90)
 
+if freq == "Monthly": horizon_days = horizon_input * 21
+elif freq == "Yearly": horizon_days = horizon_input * 252
+else: horizon_days = horizon_input
 
-if st.button("Run analysis"):
-    # 1. Data loading
-    st.subheader("1. Data loading")
-    prices, returns = load_prices(tickers, start, end, freq)
+method = st.sidebar.selectbox("Display Main Model", ["ARIMA", "XGBoost", "Minimum Variance", "Historical"])
 
-    st.write("Prices")
-    fig_prices = px.line(prices, title="Prices")
-    fig_prices.update_layout(xaxis_tickformat="%b-%y")
-    st.plotly_chart(fig_prices, use_container_width=True)
+# Run Analysis Button on Main Panel
+if st.button("Run Analysis", type="primary"):
+    if not tickers:
+        st.error("Please select at least one stock.")
+    else:
+        prices, returns = load_data(tickers, start_dt, end_dt)
+        forecast_index = [pd.to_datetime(end_dt) + timedelta(days=i) for i in range(1, horizon_days + 1)]
+        _, cov = estimate_risk_return(returns, horizon_days)
+        
+        # --- CALCULATION FOR ALL STRATEGIES ---
+        # 1. ARIMA
+        arima_forecasts = {col: get_arima_forecast_series(returns[col], horizon_days) for col in returns.columns}
+        mu_arima = pd.Series({col: f.mean() * horizon_days for col, f in arima_forecasts.items()})
+        w_arima = mean_variance_optimization(mu_arima, cov, "max_sharpe")
+        
+        # 2. XGBoost
+        xgb_forecasts = {col: pd.Series(get_xgb_forecast_series(returns[col], horizon_days).values, index=forecast_index) for col in returns.columns}
+        mu_xgb = pd.Series({col: f.mean() * horizon_days for col, f in xgb_forecasts.items()})
+        w_xgb = mean_variance_optimization(mu_xgb, cov, "max_sharpe")
+        
+        # 3. Minimum Variance (uses historical mu for metrics only)
+        mu_hist, _ = estimate_risk_return(returns, horizon_days)
+        w_min_var = mean_variance_optimization(mu_hist, cov, "min_variance")
 
-    st.write("Returns")
-    fig_returns = px.line(returns, title="Returns")
-    fig_returns.update_layout(xaxis_tickformat="%b-%y")
-    st.plotly_chart(fig_returns, use_container_width=True)
+        # Select model to display in charts
+        if method == "ARIMA":
+            current_w, current_f, current_mu = w_arima, arima_forecasts, mu_arima
+        elif method == "XGBoost":
+            current_w, current_f, current_mu = w_xgb, xgb_forecasts, mu_xgb
+        elif method == "Minimum Variance":
+            current_w, current_f, current_mu = w_min_var, None, mu_hist
+        else:
+            current_w, current_f, current_mu = w_arima, None, mu_hist
 
-    # Train / Future split
-    split_point = int(len(prices) * 0.8)
-    train_prices = prices.iloc[:split_point]
-    future_prices = prices.iloc[split_point:]
+        # --- PRICE & RETURN FORECAST CHARTS ---
+        st.subheader(f"Price & Log-Return Forecast (Displaying: {method})")
+        cols = st.columns(len(tickers))
+        date_fmt = mdates.DateFormatter('%d-%m-%Y')
 
-    train_returns = train_prices.pct_change().dropna()
-    future_returns = future_prices.pct_change().dropna()
+        for i, ticker in enumerate(tickers):
+            with cols[i]:
+                fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6, 8))
+                hist_ret = returns[ticker].iloc[-30:]
+                hist_pr = prices[ticker].iloc[-30:]
 
-    # 2. Forecasting
-    st.subheader("2. Price forecasting (Prophet)")
-    forecast_prices = forecast_prices_prophet(train_prices, horizon)
-    forecast_returns = forecast_prices.pct_change().dropna()
+                ax1.plot(hist_ret.index, hist_ret, label="History")
+                if current_f:
+                    f_plot = current_f[ticker]
+                    f_plot.index = forecast_index
+                    ax1.plot(f_plot.index, f_plot, color='red', label="Forecast")
+                ax1.set_title(f"{ticker} Returns")
+                ax1.xaxis.set_major_formatter(date_fmt)
+                plt.setp(ax1.get_xticklabels(), rotation=45)
 
-    st.write("Forecasted prices")
-    fig_f_prices = px.line(forecast_prices, title="Forecasted prices")
-    fig_f_prices.update_layout(xaxis_tickformat="%b-%y")
-    st.plotly_chart(fig_f_prices, use_container_width=True)
+                ax2.plot(hist_pr.index, hist_pr, label="History")
+                if current_f:
+                    last_price = prices[ticker].iloc[-1]
+                    f_prices = last_price * np.exp(np.cumsum(current_f[ticker]))
+                    ax2.plot(forecast_index, f_prices, color='green', label="Price Forecast")
+                ax2.set_title(f"{ticker} Price")
+                ax2.xaxis.set_major_formatter(date_fmt)
+                plt.setp(ax2.get_xticklabels(), rotation=45)
+                fig.tight_layout()
+                st.pyplot(fig)
 
-    st.write("Forecasted returns")
-    fig_f_returns = px.line(forecast_returns, title="Forecasted returns")
-    fig_f_returns.update_layout(xaxis_tickformat="%b-%y")
-    st.plotly_chart(fig_f_returns, use_container_width=True)
+        # --- COMPARISON TABLE ---
+        st.divider()
+        st.subheader("Strategy Comparison (Summary)")
 
-    # 3. Diagnostics
-    st.subheader("3. Data diagnostics")
-    col5, col6, col7 = st.columns(3)
-    with col5:
-        diagnose_returns(train_returns, "Historical returns")
-    with col6:
-        diagnose_returns(forecast_returns, "Forecasted returns")
-    with col7:
-        diagnose_returns(future_returns, "Realized returns")
+        def get_metrics(w, mu_val, cov_val, ret_series):
+            r = w @ mu_val
+            v = np.sqrt(w @ cov_val @ w)
+            s = r / v if v != 0 else 0
+            sort = calculate_sortino(ret_series @ w) * np.sqrt(horizon_days)
+            return [f"{r:.4f}", f"{v:.4f}", f"{s:.4f}", f"{sort:.4f}"]
 
-    # 4. Optimization
-    st.subheader("4. Portfolio optimization")
+        comp_data = {
+            "ARIMA": get_metrics(w_arima, mu_arima, cov, returns),
+            "XGBoost": get_metrics(w_xgb, mu_xgb, cov, returns),
+            "Min Variance": get_metrics(w_min_var, mu_hist, cov, returns)
+        }
+        st.table(pd.DataFrame(comp_data, index=["Return", "Volatility", "Sharpe Ratio", "Sortino Ratio"]))
 
-    w_hist = optimize_portfolio(train_returns, rf)
-    w_fore = optimize_portfolio(forecast_returns, rf)
-    w_real = optimize_portfolio(future_returns, rf)
+        # --- OPTIMAL ALLOCATION (Main Method) ---
+        c1, c2 = st.columns([1, 1])
+        with c1:
+            st.subheader(f"Allocation: {method}")
+            fig_w, ax_w = plt.subplots()
+            current_w.plot(kind='bar', ax=ax_w, color='teal')
+            for bar in ax_w.patches:
+                ax_w.annotate(f'{bar.get_height():.4f}', (bar.get_x() + bar.get_width() / 2, bar.get_height()), 
+                              ha='center', va='bottom', fontweight='bold', fontsize=9)
+            st.pyplot(fig_w)
 
-    st.write("Historical portfolio:")
-    st.write(w_hist.T if w_hist is not None else "❌ Optimization failed")
-
-    st.write("Forecast-based portfolio:")
-    st.write(w_fore.T if w_fore is not None else "❌ Optimization failed")
-
-    st.write("Realized optimal portfolio:")
-    st.write(w_real.T if w_real is not None else "❌ Optimization failed")
-
-
-    # 5. Metrics
-    st.subheader("5. Portfolio metrics")
-
-    metrics_hist = portfolio_metrics(w_hist, future_returns, rf)
-    metrics_fore = portfolio_metrics(w_fore, future_returns, rf)
-    metrics_real = portfolio_metrics(w_real, future_returns, rf)
-
-    df_metrics = pd.DataFrame({
-        "Historical": metrics_hist,
-        "Forecast-based": metrics_fore,
-        "Realized optimal": metrics_real
-    }, index=["Return", "Volatility", "Sharpe", "Sortino"])
-
-    st.table(df_metrics)
-
-    # 6. Cumulative returns
-    plot_cumulative_returns(future_returns, w_hist, w_fore, w_real, rf)
+        with c2:
+            st.subheader("Efficient Frontier")
+            
+            target_rets = np.linspace(current_mu.min(), current_mu.max(), 30)
+            vols = []
+            for tr in target_rets:
+                w_opt = cp.Variable(len(current_mu))
+                p = cp.Problem(cp.Minimize(cp.quad_form(w_opt, cov.values)), [cp.sum(w_opt) == 1, w_opt @ current_mu.values >= tr, w_opt >= 0])
+                p.solve()
+                if w_opt.value is not None: vols.append(np.sqrt(w_opt.value @ cov.values @ w_opt.value))
+            
+            fig_ef, ax_ef = plt.subplots()
+            ax_ef.plot(vols, target_rets[:len(vols)], 'g--', label="Frontier")
+            p_vol = np.sqrt(current_w @ cov @ current_w)
+            p_ret = current_w @ current_mu
+            ax_ef.scatter(p_vol, p_ret, color='red', s=100, label="Selected Optimal")
+            ax_ef.set_xlabel("Risk")
+            ax_ef.set_ylabel("Return")
+            ax_ef.legend()
+            st.pyplot(fig_ef)

@@ -1,8 +1,0 @@
-streamlit
-yfinance
-pandas
-numpy
-matplotlib
-prophet
-riskfolio-lib
-plotly
