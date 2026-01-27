@@ -2,7 +2,7 @@
 
 ## Project Overview
 ![Portfolio Forecasting & Optimization](docs/Portfolio_forecasting.png)
-This mini-project is designed to convert simple English questions into SQL queries and retrieve the results from a database (by using the Chinook music store database: https://github.com/lerocha/chinook-database).
+This project provides an end-to-end, interactive environment for portfolio analysis, optimization, and forecasting, designed to guide users from historical insights to actionable investment decisions.
 
 ## Data  
 
@@ -14,7 +14,7 @@ I used the **Yahoo Finance API** through the `yfinance` Python package.
 - **Date range**: User-defined — ensure you handle enough historical data to compute returns and allow for a forecasting window.  
 
 ## Mission Objectives  
-This project simulates a **real technical interview case study** where you apply **financial engineering**, **machine learning**, and **data science** skills to create an interactive application for portfolio analysis.  
+This project applied **financial engineering**, **machine learning**, and **data science** skills to create an interactive portfolio analysis application.
 
 - Understand **time-series manipulations** (returns, volatility, correlations).  
 - Apply **time-series forecasting** methods to predict future prices.  
